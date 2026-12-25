@@ -1,0 +1,328 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Check Python script syntax
+        run: python3 -B -m py_compile scripts/compile_deck.py scripts/unpack_deck.py scripts/qa_and_export.py
+      - name: Check runtime JS syntax
+        run: |
+          node --check runtime/engine.js
+          node --check runtime/presenter.js
+      - name: Smoke-test compile, patch sync, unpack, upgrade, serve, and static QA
+        run: |
+          python3 -B - <<'PY'
+          import json
+          import subprocess
+          import sys
+          import tempfile
+          import threading
+          import urllib.error
+          import urllib.request
+          from functools import partial
+          from pathlib import Path
+
+          sys.path.insert(0, str(Path("scripts").resolve()))
+          import compile_deck
+          from unpack_deck import parse_meta_comment
+
+          def read_engine_config(html_text: str) -> dict:
+              cfg_m = compile_deck._find_engine_config_match(html_text)
+              assert cfg_m is not None, "__WOW_CONFIG__ not found in runtime <script>"
+              start = cfg_m.end()
+              while start < len(html_text) and html_text[start].isspace():
+                  start += 1
+              obj, _ = json.JSONDecoder().raw_decode(html_text, start)
+              return obj
+
+          with tempfile.TemporaryDirectory() as td:
+              root = Path(td)
+              src = root / "slides_build"
+              (src / "slides").mkdir(parents=True)
+              (src / "assets").mkdir(parents=True)
+              (src / "assets" / "dot.svg").write_text(
+                  '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><circle cx="5" cy="5" r="4"/></svg>\n',
+                  encoding="utf-8",
+              )
+              (src / "deck.json").write_text(
+                  json.dumps(
+                      {
+                          "title": "CI Smoke Deck",
+                          "lang": "en",
+                          "defaultFx": "wipe",
+                          "slides": [
+                              {"id": "intro", "title": "Intro", "steps": 1},
+                              {"id": "inner", "title": "Inner Fragment", "steps": 0},
+                          ],
+                      }
+                  ),
+                  encoding="utf-8",
+              )
+              (src / "tokens.css").write_text(
+                  ":root { --bg: #ffffff; --ink: #111111; }\n", encoding="utf-8"
+              )
+              (src / "slides" / "intro.html").write_text(
+                  '<section class="slide" data-slide-id="intro" data-steps="1" data-fx="glide" data-dark="0">'
+                  '<h1>Hello</h1><img src="assets/dot.svg" alt="dot">'
+                  '<pre>const __WOW_CONFIG__ = ({"slides":[{"id":"intro","steps":1}]})</pre>'
+                  '<p class="step-1">One</p></section>\n',
+                  encoding="utf-8",
+              )
+              (src / "slides" / "intro.css").write_text("h1 { letter-spacing: -0.02em; }\n", encoding="utf-8")
+              (src / "slides" / "intro.js").write_text(
+                  "window.WOW.registerFX('intro', () => ({}));\n", encoding="utf-8"
+              )
+              (src / "slides" / "inner.html").write_text("<h2>Inner</h2>\n", encoding="utf-8")
+
+              deck_html = root / "Deck.html"
+              subprocess.run(
+                  [sys.executable, "-B", "scripts/compile_deck.py", "--src", str(src), "--out", str(deck_html)],
+                  check=True,
+              )
+
+              # 1. Patching an inner-HTML fragment must NOT mutate deck.json or inject defaultFx/dark
+              inner_frag = src / "slides" / "inner.html"
+              inner_frag.write_text("<h2>Inner Updated</h2>\n", encoding="utf-8")
+              subprocess.run(
+                  [
+                      sys.executable,
+                      "-B",
+                      "scripts/compile_deck.py",
+                      "--patch-slide",
+                      str(deck_html),
+                      "--id",
+                      "inner",
+                      "--html",
+                      str(inner_frag),
+                  ],
+                  check=True,
+              )
+              after_inner = deck_html.read_text(encoding="utf-8")
+              inner_meta = parse_meta_comment(after_inner)["deck"]["slides"][1]
+              assert "fx" not in inner_meta and "dark" not in inner_meta
+
+              # 2. Patching a full <section> syncs @wow:meta + runtime __WOW_CONFIG__ without touching slide <pre>
+              patched_frag = src / "slides" / "intro.html"
+              patched_frag.write_text(
+                  '<section class="slide" data-slide-id="intro" data-steps="2" data-fx="fade" data-dark="1">'
+                  '<h1>Hello</h1><img src="assets/dot.svg" alt="dot">'
+                  '<pre>const __WOW_CONFIG__ = ({"slides":[{"id":"intro","steps":1}]})</pre>'
+                  '<p class="step-1">One</p><p class="step-2">Two</p></section>\n',
+                  encoding="utf-8",
+              )
+              subprocess.run(
+                  [
+                      sys.executable,
+                      "-B",
+                      "scripts/compile_deck.py",
+                      "--patch-slide",
+                      str(deck_html),
+                      "--id",
+                      "intro",
+                      "--html",
+                      str(patched_frag),
+                  ],
+                  check=True,
+              )
+              patched_text = deck_html.read_text(encoding="utf-8")
+              assert '<pre>const __WOW_CONFIG__ = ({"slides":[{"id":"intro","steps":1}]})</pre>' in patched_text
+              meta = parse_meta_comment(patched_text)
+              assert meta is not None
+              assert meta["deck"]["slides"][0]["steps"] == 2
+              assert meta["deck"]["slides"][0]["fx"] == "fade"
+              assert meta["deck"]["slides"][0]["dark"] is True
+              cfg = read_engine_config(patched_text)
+              assert cfg["slides"][0]["steps"] == 2
+              assert cfg["slides"][0]["fx"] == "fade"
+              assert cfg["slides"][0]["dark"] is True
+
+              # 3. Removing data-fx and data-dark (or quoting them in data-title) clears stale overrides
+              patched_frag.write_text(
+                  '<section class="slide" data-slide-id="intro" data-title="Use data-dark=1" '
+                  'data-custom-data-fx="zoom" data-steps="2">'
+                  '<h1>Hello</h1><img src="assets/dot.svg" alt="dot">'
+                  '<p class="step-1">One</p><p class="step-2">Two</p></section>\n',
+                  encoding="utf-8",
+              )
+              subprocess.run(
+                  [
+                      sys.executable,
+                      "-B",
+                      "scripts/compile_deck.py",
+                      "--patch-slide",
+                      str(deck_html),
+                      "--id",
+                      "intro",
+                      "--html",
+                      str(patched_frag),
+                  ],
+                  check=True,
+              )
+              cleared_text = deck_html.read_text(encoding="utf-8")
+              cleared_meta = parse_meta_comment(cleared_text)["deck"]["slides"][0]
+              cleared_cfg = read_engine_config(cleared_text)["slides"][0]
+              assert "fx" not in cleared_meta and "dark" not in cleared_meta
+              assert "fx" not in cleared_cfg and "dark" not in cleared_cfg
+
+              # 4. Unpack, upgrade, and static QA round-trip
+              unpacked = root / "unpacked"
+              subprocess.run(
+                  [sys.executable, "-B", "scripts/unpack_deck.py", "--html", str(deck_html), "--out-dir", str(unpacked)],
+                  check=True,
+              )
+              assert (unpacked / "assets" / "dot.svg").is_file()
+              upgraded = root / "Upgraded.html"
+              subprocess.run(
+                  [sys.executable, "-B", "scripts/compile_deck.py", "--upgrade", str(deck_html), "--out", str(upgraded)],
+                  check=True,
+              )
+              subprocess.run(
+                  [
+                      sys.executable,
+                      "-B",
+                      "scripts/qa_and_export.py",
+                      "--html",
+                      str(upgraded),
+                      "--out-dir",
+                      str(root / "qa"),
+                      "--skip-pdf",
+                  ],
+                  check=True,
+              )
+
+              # 5. Speech parity round-trip (on unpacked deck) + patch-slide mismatch warning check
+              (unpacked / "speech.json").write_text(
+                  json.dumps(
+                      {
+                          "slides": {
+                              "intro": {
+                                  "clicks": 2,
+                                  "durationSec": 30,
+                                  "paragraphs": ["Intro line", "[CLICK] Beat one", "[CLICK] Beat two"],
+                              },
+                              "inner": {
+                                  "clicks": 0,
+                                  "durationSec": 20,
+                                  "paragraphs": ["Inner line"],
+                              },
+                          }
+                      }
+                  ),
+                  encoding="utf-8",
+              )
+              spoken_html = root / "Spoken.html"
+              speech_out = root / "speech_data.json"
+              subprocess.run(
+                  [
+                      sys.executable,
+                      "-B",
+                      "scripts/compile_deck.py",
+                      "--src",
+                      str(unpacked),
+                      "--out",
+                      str(spoken_html),
+                      "--speech-out",
+                      str(speech_out),
+                  ],
+                  check=True,
+              )
+              subprocess.run(
+                  [
+                      sys.executable,
+                      "-B",
+                      "scripts/qa_and_export.py",
+                      "--html",
+                      str(spoken_html),
+                      "--speech",
+                      str(speech_out),
+                      "--out-dir",
+                      str(root / "qa_spoken"),
+                      "--skip-pdf",
+                  ],
+                  check=True,
+              )
+              mismatch_frag = unpacked / "slides" / "intro.html"
+              mismatch_frag.write_text(
+                  '<section class="slide" data-slide-id="intro" data-steps="3"><h1>Hi</h1></section>\n',
+                  encoding="utf-8",
+              )
+              patch_proc = subprocess.run(
+                  [
+                      sys.executable,
+                      "-B",
+                      "scripts/compile_deck.py",
+                      "--patch-slide",
+                      str(spoken_html),
+                      "--id",
+                      "intro",
+                      "--html",
+                      str(mismatch_frag),
+                  ],
+                  check=True,
+                  capture_output=True,
+                  text=True,
+              )
+              assert "subsequent --upgrade will fail" in patch_proc.stderr
+              # Verify a second patch while still out of sync still warns
+              patch_proc_2 = subprocess.run(
+                  [
+                      sys.executable,
+                      "-B",
+                      "scripts/compile_deck.py",
+                      "--patch-slide",
+                      str(spoken_html),
+                      "--id",
+                      "intro",
+                      "--html",
+                      str(mismatch_frag),
+                  ],
+                  check=True,
+                  capture_output=True,
+                  text=True,
+              )
+              assert "subsequent --upgrade will fail" in patch_proc_2.stderr
+
+              # 6. Verify --serve exposes only the target HTML file, never sibling files
+              (root / ".env").write_text("SECRET=should-not-leak\n", encoding="utf-8")
+              handler = partial(compile_deck._SingleFileHandler, target_file=deck_html.resolve())
+              httpd = compile_deck._LocalHTTPServer(("127.0.0.1", 0), handler)
+              port = httpd.server_address[1]
+              thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+              thread.start()
+              opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+              try:
+                  with opener.open(f"http://127.0.0.1:{port}/{deck_html.name}?presenter=1") as resp:
+                      assert resp.status == 200
+                      assert resp.headers.get("Cache-Control") == "no-store"
+                      assert b"CI Smoke Deck" in resp.read()
+                  with opener.open(f"http://127.0.0.1:{port}/") as resp:
+                      assert resp.status == 200
+                  with opener.open(f"http://127.0.0.1:{port}/favicon.ico") as resp:
+                      assert resp.status == 204
+                  try:
+                      opener.open(f"http://127.0.0.1:{port}/.env")
+                      raise AssertionError("Sibling .env file should not be served")
+                  except urllib.error.HTTPError as exc:
+                      assert exc.code == 404
+              finally:
+                  httpd.shutdown()
+                  httpd.server_close()
+          print("CI SMOKE PASSED")
+          PY
